@@ -1,0 +1,349 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:bmc_audio_flutter/bmc_audio_flutter.dart';
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+void main() {
+  runApp(const MyApp());
+}
+
+class MyApp extends StatelessWidget {
+  const MyApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'BMC Audio Demo',
+      theme: ThemeData(colorSchemeSeed: Colors.indigo, useMaterial3: true),
+      home: const AudioPage(),
+    );
+  }
+}
+
+// ─── Model ────────────────────────────────────────────────────────────────────
+
+class _Track {
+  _Track(this.path) : name = path.split(Platform.pathSeparator).last;
+
+  final String path;
+  final String name;
+  int delayMs = 0;
+  final TextEditingController delayController = TextEditingController(text: '0');
+
+  void dispose() => delayController.dispose();
+}
+
+// ─── Page ─────────────────────────────────────────────────────────────────────
+
+class AudioPage extends StatefulWidget {
+  const AudioPage({super.key});
+
+  @override
+  State<AudioPage> createState() => _AudioPageState();
+}
+
+class _AudioPageState extends State<AudioPage> {
+  static const int _sampleRate = 16000;
+  static const int _chunkSize = 1280; // bytes per push
+
+  final BmcAudio _audio = BmcAudio();
+  final List<_Track> _tracks = [];
+
+  bool _mixerStarted = false;
+  bool _isPlaying = false;
+  bool _useSpeaker = false;
+
+  // Delay giữa các chunk (ms) – người dùng có thể chỉnh
+  int _delayMs = 40;
+  final TextEditingController _delayController =
+      TextEditingController(text: '40');
+
+  // ── Mixer lifecycle ──────────────────────────────────────────────────────
+
+  void _ensureMixer() {
+    if (_mixerStarted) return;
+    if (_audio.startMixer(_sampleRate) == 0) _mixerStarted = true;
+  }
+
+  @override
+  void dispose() {
+    if (_mixerStarted) _audio.stopMixer();
+    _delayController.dispose();
+    for (final t in _tracks) t.dispose();
+    super.dispose();
+  }
+
+  Future<void> onToggleSpeaker(bool useSpeaker) async {
+    if (useSpeaker) {
+      await BmcAudioFlutter.useSpeaker();
+    } else {
+      await BmcAudioFlutter.useEarpiece();
+    }
+    setState(() => _useSpeaker = useSpeaker);
+  }
+
+  // ── File list management ─────────────────────────────────────────────────
+
+  Future<void> _pickFiles() async {
+    final result = await FilePicker.platform.pickFiles(
+      allowMultiple: true,
+      type: FileType.any,
+      withData: false,
+    );
+    if (result == null) return;
+    setState(() {
+      for (final pf in result.files) {
+        if (pf.path != null) _tracks.add(_Track(pf.path!));
+      }
+    });
+  }
+
+  void _removeTrack(int index) {
+    if (_isPlaying) return;
+    _tracks[index].dispose();
+    setState(() => _tracks.removeAt(index));
+  }
+
+  void _clearAll() {
+    if (_isPlaying) return;
+    for (final t in _tracks) t.dispose();
+    setState(() => _tracks.clear());
+  }
+
+  // ── Playback ─────────────────────────────────────────────────────────────
+
+  /// Đẩy toàn bộ dữ liệu của [track] vào native stream [streamId], sau delay khởi đầu.
+  Future<void> _streamFile(int streamId, _Track track) async {
+    if (track.delayMs > 0) await Future.delayed(Duration(milliseconds: track.delayMs));
+    final raf = await File(track.path).open();
+    try {
+      while (true) {
+        final chunk = await raf.read(_chunkSize);
+        if (chunk.isEmpty) break;
+        _audio.pushPcmS16Mono(streamId, Uint8List.fromList(chunk));
+        if (_delayMs > 0) await Future.delayed(Duration(milliseconds: _delayMs));
+      }
+    } finally {
+      await raf.close();
+    }
+    _audio.endStream(streamId);
+  }
+
+  Future<void> _playAll() async {
+    if (_tracks.isEmpty || _isPlaying) return;
+    _ensureMixer();
+
+    setState(() => _isPlaying = true);
+
+    // Tạo stream cho từng track
+    final Map<int, int> trackIndexToStreamId = {};
+    for (int i = 0; i < _tracks.length; i++) {
+      final streamId = _audio.createStream();
+      if (streamId >= 0) trackIndexToStreamId[i] = streamId;
+    }
+
+    // Phát đồng thời tất cả
+    try {
+      await Future.wait([
+        for (final entry in trackIndexToStreamId.entries)
+          _streamFile(entry.value, _tracks[entry.key]),
+      ]);
+    } finally {
+      // Destroy tất cả stream sau khi hoàn thành (hoặc lỗi)
+      for (final streamId in trackIndexToStreamId.values) {
+        _audio.destroyStream(streamId);
+      }
+      setState(() => _isPlaying = false);
+    }
+  }
+
+  // ── UI ───────────────────────────────────────────────────────────────────
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('BMC Audio – PCM Player'),
+        actions: [
+          IconButton(
+            tooltip: _useSpeaker ? 'Đang dùng loa ngoài' : 'Đang dùng loa trong',
+            icon: Icon(_useSpeaker ? Icons.volume_up : Icons.hearing),
+            onPressed: () => onToggleSpeaker(!_useSpeaker),
+          ),
+          if (_tracks.isNotEmpty && !_isPlaying)
+            IconButton(
+              tooltip: 'Xoá tất cả',
+              icon: const Icon(Icons.delete_sweep),
+              onPressed: _clearAll,
+            ),
+        ],
+      ),
+      body: Column(
+        children: [
+          // ── Delay control ──────────────────────────────────────────────
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+            child: Row(
+              children: [
+                const Text('Delay (ms):'),
+                const SizedBox(width: 12),
+                SizedBox(
+                  width: 80,
+                  child: TextField(
+                    controller: _delayController,
+                    keyboardType: TextInputType.number,
+                    inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                    decoration: const InputDecoration(
+                      isDense: true,
+                      border: OutlineInputBorder(),
+                      contentPadding:
+                          EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                    ),
+                    onChanged: (v) => _delayMs = int.tryParse(v) ?? _delayMs,
+                    enabled: !_isPlaying,
+                  ),
+                ),
+                const SizedBox(width: 16),
+                Text(
+                  '≈ ${_chunkSize ~/ 2} samples / chunk',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ],
+            ),
+          ),
+
+          const Divider(),
+
+          // ── Track list ─────────────────────────────────────────────────
+          Expanded(
+            child: _tracks.isEmpty
+                ? const Center(
+                    child: Text('Chưa có tệp. Nhấn + để thêm tệp PCM.'))
+                : ListView.separated(
+                    padding: const EdgeInsets.all(12),
+                    itemCount: _tracks.length,
+                    separatorBuilder: (_, __) => const SizedBox(height: 6),
+                    itemBuilder: (context, i) => _TrackTile(
+                      index: i + 1,
+                      track: _tracks[i],
+                      canRemove: !_isPlaying,
+                      onRemove: () => _removeTrack(i),
+                      onDelayChanged: (v) => _tracks[i].delayMs = v,
+                    ),
+                  ),
+          ),
+
+          // ── Bottom bar ─────────────────────────────────────────────────
+          SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: FilledButton.icon(
+                      onPressed: _isPlaying ? null : _pickFiles,
+                      icon: const Icon(Icons.add),
+                      label: const Text('Thêm tệp PCM'),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: FilledButton.icon(
+                      onPressed:
+                          _tracks.isNotEmpty && !_isPlaying ? _playAll : null,
+                      icon: _isPlaying
+                          ? const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: Colors.white,
+                              ),
+                            )
+                          : const Icon(Icons.play_arrow),
+                      label: Text(_isPlaying ? 'Đang phát…' : 'Phát tất cả'),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// ─── Track tile ───────────────────────────────────────────────────────────────
+
+class _TrackTile extends StatelessWidget {
+  const _TrackTile({
+    required this.index,
+    required this.track,
+    required this.canRemove,
+    required this.onRemove,
+    required this.onDelayChanged,
+  });
+
+  final int index;
+  final _Track track;
+  final bool canRemove;
+  final VoidCallback onRemove;
+  final ValueChanged<int> onDelayChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+        child: Row(
+          children: [
+            CircleAvatar(radius: 16, child: Text('$index')),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(track.name,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.bodyMedium),
+                  Text(track.path,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.bodySmall),
+                ],
+              ),
+            ),
+            const SizedBox(width: 8),
+            SizedBox(
+              width: 72,
+              child: TextField(
+                controller: track.delayController,
+                keyboardType: TextInputType.number,
+                inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                enabled: canRemove,
+                decoration: const InputDecoration(
+                  isDense: true,
+                  border: OutlineInputBorder(),
+                  contentPadding:
+                      EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+                  suffixText: 'ms',
+                  labelText: 'Delay',
+                ),
+                onChanged: (v) => onDelayChanged(int.tryParse(v) ?? 0),
+              ),
+            ),
+            IconButton(
+              tooltip: 'Xoá',
+              icon: const Icon(Icons.close),
+              onPressed: canRemove ? onRemove : null,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
