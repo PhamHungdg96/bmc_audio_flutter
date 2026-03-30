@@ -56,11 +56,12 @@ class _AudioPageState extends State<AudioPage> {
   bool _mixerStarted = false;
   bool _isPlaying = false;
   bool _useSpeaker = false;
+  int _selectedDeviceIndex = 0;
 
   // Delay giữa các chunk (ms) – người dùng có thể chỉnh
-  int _delayMs = 40;
+  int _delayMs = 1;
   final TextEditingController _delayController =
-      TextEditingController(text: '40');
+      TextEditingController(text: '1');
 
   // ── Mixer lifecycle ──────────────────────────────────────────────────────
 
@@ -84,6 +85,44 @@ class _AudioPageState extends State<AudioPage> {
       await BmcAudioFlutter.useEarpiece();
     }
     setState(() => _useSpeaker = useSpeaker);
+  }
+
+  Future<void> _showDevicePicker() async {
+    _ensureMixer();
+    final count = _audio.getPlaybackDeviceCount();
+    if (count <= 0) return;
+    final devices = List.generate(count, (i) => _audio.getPlaybackDeviceName(i));
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setLocal) => SimpleDialog(
+          title: const Text('Chọn thiết bị phát'),
+          children: [
+            for (int i = 0; i < devices.length; i++)
+              SimpleDialogOption(
+                onPressed: () {
+                  _audio.switchPlaybackDevice(i);
+                  setState(() => _selectedDeviceIndex = i);
+                  Navigator.pop(ctx);
+                },
+                child: Row(
+                  children: [
+                    SizedBox(
+                      width: 24,
+                      child: i == _selectedDeviceIndex
+                          ? const Icon(Icons.check, size: 18)
+                          : null,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(child: Text(devices[i])),
+                  ],
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
   }
 
   // ── File list management ─────────────────────────────────────────────────
@@ -152,6 +191,8 @@ class _AudioPageState extends State<AudioPage> {
         for (final entry in trackIndexToStreamId.entries)
           _streamFile(entry.value, _tracks[entry.key]),
       ]);
+      // Chờ mixer rảnh trên isolate riêng để không block UI thread
+      await _audio.waitMixerIdleAsync();
     } finally {
       // Destroy tất cả stream sau khi hoàn thành (hoặc lỗi)
       for (final streamId in trackIndexToStreamId.values) {
@@ -169,11 +210,19 @@ class _AudioPageState extends State<AudioPage> {
       appBar: AppBar(
         title: const Text('BMC Audio – PCM Player'),
         actions: [
-          IconButton(
-            tooltip: _useSpeaker ? 'Đang dùng loa ngoài' : 'Đang dùng loa trong',
-            icon: Icon(_useSpeaker ? Icons.volume_up : Icons.hearing),
-            onPressed: () => onToggleSpeaker(!_useSpeaker),
-          ),
+          if (Platform.isAndroid || Platform.isIOS)
+            IconButton(
+              tooltip: _useSpeaker ? 'Đang dùng loa ngoài' : 'Đang dùng loa trong',
+              icon: Icon(_useSpeaker ? Icons.volume_up : Icons.hearing),
+              onPressed: () => onToggleSpeaker(!_useSpeaker),
+            )
+          else if (Platform.isWindows)
+            IconButton(
+              tooltip: 'Chọn thiết bị phát',
+              icon: const Icon(Icons.speaker),
+              onPressed: _showDevicePicker,
+            ),
+
           if (_tracks.isNotEmpty && !_isPlaying)
             IconButton(
               tooltip: 'Xoá tất cả',

@@ -1,6 +1,7 @@
 
 import 'dart:ffi';
 import 'dart:io' show Platform;
+import 'dart:isolate';
 import 'dart:typed_data';
 import 'package:ffi/ffi.dart';
 import 'package:flutter/services.dart';
@@ -30,6 +31,8 @@ typedef _GetPlaybackDeviceCountNative = Int32 Function();
 typedef _GetPlaybackDeviceNameNative = Int32 Function(
     Int32 index, Pointer<Char> out, Int32 outCap);
 typedef _SwitchPlaybackDeviceNative = Int32 Function(Int32 newIndex);
+typedef _IsMixerIdleNative = Int32 Function();
+typedef _WaitMixerIdleNative = Void Function();
 
 // ─── Dart typedefs (Dart call signatures) ────────────────────────────────────
 
@@ -44,6 +47,8 @@ typedef _GetPlaybackDeviceCount = int Function();
 typedef _GetPlaybackDeviceName = int Function(
     int index, Pointer<Char> out, int outCap);
 typedef _SwitchPlaybackDevice = int Function(int newIndex);
+typedef _IsMixerIdle = int Function();
+typedef _WaitMixerIdle = void Function();
 
 // ─── BmcAudio – FFI wrapper ───────────────────────────────────────────────────
 
@@ -62,6 +67,8 @@ class BmcAudio {
   late final _GetPlaybackDeviceCount _getPlaybackDeviceCount;
   late final _GetPlaybackDeviceName _getPlaybackDeviceName;
   late final _SwitchPlaybackDevice _switchPlaybackDevice;
+  late final _IsMixerIdle _isMixerIdle;
+  late final _WaitMixerIdle _waitMixerIdle;
 
   BmcAudio._() {
     _lib = _loadLibrary();
@@ -87,6 +94,10 @@ class BmcAudio {
     _switchPlaybackDevice =
         _lib.lookupFunction<_SwitchPlaybackDeviceNative, _SwitchPlaybackDevice>(
             'switchPlaybackDevice');
+    _isMixerIdle = _lib.lookupFunction<_IsMixerIdleNative, _IsMixerIdle>(
+      'isMixerIdle');
+    _waitMixerIdle = _lib.lookupFunction<_WaitMixerIdleNative, _WaitMixerIdle>(
+      'waitMixerIdle');
   }
 
   static DynamicLibrary _loadLibrary() {
@@ -143,4 +154,13 @@ class BmcAudio {
   }
   /// Chuyển sang thiết bị phát với [newIndex]. Trả về 0 nếu thành công.
   int switchPlaybackDevice(int newIndex) => _switchPlaybackDevice(newIndex);
+  int isMixerIdle() => _isMixerIdle();
+  void waitMixerIdle() => _waitMixerIdle();
+
+  /// Chờ mixer rảnh mà không block UI thread – chạy waitMixerIdle trên Isolate riêng.
+  Future<void> waitMixerIdleAsync() async{
+    while (isMixerIdle() == 0) {
+        await Future.delayed(const Duration(milliseconds: 20));
+      }
+  }
 }
