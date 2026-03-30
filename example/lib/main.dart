@@ -57,6 +57,7 @@ class _AudioPageState extends State<AudioPage> {
   bool _isPlaying = false;
   bool _useSpeaker = false;
   int _selectedDeviceIndex = 0;
+  Map<int, int> trackIndexToStreamId = {};
 
   // Delay giữa các chunk (ms) – người dùng có thể chỉnh
   int _delayMs = 1;
@@ -71,7 +72,13 @@ class _AudioPageState extends State<AudioPage> {
   }
 
   @override
-  void dispose() {
+  void dispose() async {
+    // Chờ mixer rảnh trên isolate riêng để không block UI thread
+    await _audio.waitMixerIdleAsync();
+    // Destroy tất cả stream sau khi hoàn thành (hoặc lỗi)
+    for (final streamId in trackIndexToStreamId.values) {
+      _audio.destroyStream(streamId);
+    }
     if (_mixerStarted) _audio.stopMixer();
     _delayController.dispose();
     for (final t in _tracks) t.dispose();
@@ -179,7 +186,7 @@ class _AudioPageState extends State<AudioPage> {
     setState(() => _isPlaying = true);
 
     // Tạo stream cho từng track
-    final Map<int, int> trackIndexToStreamId = {};
+    
     for (int i = 0; i < _tracks.length; i++) {
       final streamId = _audio.createStream();
       if (streamId >= 0) trackIndexToStreamId[i] = streamId;
@@ -191,13 +198,7 @@ class _AudioPageState extends State<AudioPage> {
         for (final entry in trackIndexToStreamId.entries)
           _streamFile(entry.value, _tracks[entry.key]),
       ]);
-      // Chờ mixer rảnh trên isolate riêng để không block UI thread
-      await _audio.waitMixerIdleAsync();
     } finally {
-      // Destroy tất cả stream sau khi hoàn thành (hoặc lỗi)
-      for (final streamId in trackIndexToStreamId.values) {
-        _audio.destroyStream(streamId);
-      }
       setState(() => _isPlaying = false);
     }
   }
