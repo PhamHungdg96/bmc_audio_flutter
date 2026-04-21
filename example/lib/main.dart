@@ -185,6 +185,8 @@ class _AudioPageState extends State<AudioPage> {
 
     setState(() => _isPlaying = true);
 
+
+    onToggleSpeaker(_useSpeaker); // Cập nhật lại thiết bị phát nếu người dùng đã toggle trước đó
     // Tạo stream cho từng track
     
     for (int i = 0; i < _tracks.length; i++) {

@@ -1,7 +1,6 @@
 
 import 'dart:ffi';
 import 'dart:io' show Platform;
-import 'dart:isolate';
 import 'dart:typed_data';
 import 'package:ffi/ffi.dart';
 import 'package:flutter/services.dart';
@@ -10,12 +9,25 @@ class BmcAudioFlutter {
   static const MethodChannel _channel = MethodChannel('bmc_audio_flutter');
 
   static Future<void> useEarpiece() async {
-    await _channel.invokeMethod('useEarpiece');
+    if (!_supportsAudioRouteSwitching) return;
+    try {
+      await _channel.invokeMethod('useEarpiece');
+    } on MissingPluginException {
+      // Plugin method may be unavailable on current platform.
+    }
   }
 
   static Future<void> useSpeaker() async {
-    await _channel.invokeMethod('useSpeaker');
+    if (!_supportsAudioRouteSwitching) return;
+    try {
+      await _channel.invokeMethod('useSpeaker');
+    } on MissingPluginException {
+      // Plugin method may be unavailable on current platform.
+    }
   }
+
+  static bool get _supportsAudioRouteSwitching =>
+      Platform.isAndroid || Platform.isIOS;
 }
 
 
