@@ -261,7 +261,7 @@ class _AudioPageState extends State<AudioPage> {
               icon: Icon(_useSpeaker ? Icons.volume_up : Icons.hearing),
               onPressed: () => onToggleSpeaker(!_useSpeaker),
             )
-          else if (Platform.isWindows)
+          else
             IconButton(
               tooltip: 'Chọn thiết bị phát',
               icon: const Icon(Icons.speaker),
