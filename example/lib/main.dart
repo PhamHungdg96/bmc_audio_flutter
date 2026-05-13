@@ -32,7 +32,9 @@ class _Track {
   final String path;
   final String name;
   int delayMs = 0;
-  final TextEditingController delayController = TextEditingController(text: '0');
+  final TextEditingController delayController = TextEditingController(
+    text: '0',
+  );
 
   void dispose() => delayController.dispose();
 }
@@ -56,13 +58,15 @@ class _AudioPageState extends State<AudioPage> {
   bool _mixerStarted = false;
   bool _isPlaying = false;
   bool _useSpeaker = false;
+  bool _stopRequested = false;
   int _selectedDeviceIndex = 0;
   Map<int, int> trackIndexToStreamId = {};
 
   // Delay giữa các chunk (ms) – người dùng có thể chỉnh
   int _delayMs = 1;
-  final TextEditingController _delayController =
-      TextEditingController(text: '1');
+  final TextEditingController _delayController = TextEditingController(
+    text: '1',
+  );
 
   // ── Mixer lifecycle ──────────────────────────────────────────────────────
 
@@ -71,15 +75,25 @@ class _AudioPageState extends State<AudioPage> {
     if (_audio.startMixer(_sampleRate) == 0) _mixerStarted = true;
   }
 
-  @override
-  void dispose() async {
-    // Chờ mixer rảnh trên isolate riêng để không block UI thread
-    await _audio.waitMixerIdleAsync();
-    // Destroy tất cả stream sau khi hoàn thành (hoặc lỗi)
+  void _destroyAllStreams() {
     for (final streamId in trackIndexToStreamId.values) {
       _audio.destroyStream(streamId);
     }
-    if (_mixerStarted) _audio.stopMixer();
+    trackIndexToStreamId.clear();
+  }
+
+  void _stopAudioEngine() {
+    _stopRequested = true;
+    _destroyAllStreams();
+    if (_mixerStarted) {
+      _audio.stopMixer();
+      _mixerStarted = false;
+    }
+  }
+
+  @override
+  void dispose() {
+    _stopAudioEngine();
     _delayController.dispose();
     for (final t in _tracks) t.dispose();
     super.dispose();
@@ -98,37 +112,43 @@ class _AudioPageState extends State<AudioPage> {
     _ensureMixer();
     final count = _audio.getPlaybackDeviceCount();
     if (count <= 0) return;
-    final devices = List.generate(count, (i) => _audio.getPlaybackDeviceName(i));
+    final devices = List.generate(
+      count,
+      (i) => _audio.getPlaybackDeviceName(i),
+    );
     if (!mounted) return;
     await showDialog<void>(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setLocal) => SimpleDialog(
-          title: const Text('Chọn thiết bị phát'),
-          children: [
-            for (int i = 0; i < devices.length; i++)
-              SimpleDialogOption(
-                onPressed: () {
-                  _audio.switchPlaybackDevice(i);
-                  setState(() => _selectedDeviceIndex = i);
-                  Navigator.pop(ctx);
-                },
-                child: Row(
+      builder:
+          (ctx) => StatefulBuilder(
+            builder:
+                (ctx, setLocal) => SimpleDialog(
+                  title: const Text('Chọn thiết bị phát'),
                   children: [
-                    SizedBox(
-                      width: 24,
-                      child: i == _selectedDeviceIndex
-                          ? const Icon(Icons.check, size: 18)
-                          : null,
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(child: Text(devices[i])),
+                    for (int i = 0; i < devices.length; i++)
+                      SimpleDialogOption(
+                        onPressed: () {
+                          _audio.switchPlaybackDevice(i);
+                          setState(() => _selectedDeviceIndex = i);
+                          Navigator.pop(ctx);
+                        },
+                        child: Row(
+                          children: [
+                            SizedBox(
+                              width: 24,
+                              child:
+                                  i == _selectedDeviceIndex
+                                      ? const Icon(Icons.check, size: 18)
+                                      : null,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(child: Text(devices[i])),
+                          ],
+                        ),
+                      ),
                   ],
                 ),
-              ),
-          ],
-        ),
-      ),
+          ),
     );
   }
 
@@ -164,31 +184,48 @@ class _AudioPageState extends State<AudioPage> {
 
   /// Đẩy toàn bộ dữ liệu của [track] vào native stream [streamId], sau delay khởi đầu.
   Future<void> _streamFile(int streamId, _Track track) async {
-    if (track.delayMs > 0) await Future.delayed(Duration(milliseconds: track.delayMs));
+    if (track.delayMs > 0)
+      await Future.delayed(Duration(milliseconds: track.delayMs));
     final raf = await File(track.path).open();
     try {
       while (true) {
+        if (_stopRequested) break;
         final chunk = await raf.read(_chunkSize);
         if (chunk.isEmpty) break;
+        if (_stopRequested) break;
         _audio.pushPcmS16Mono(streamId, Uint8List.fromList(chunk));
-        if (_delayMs > 0) await Future.delayed(Duration(milliseconds: _delayMs));
+        if (_delayMs > 0)
+          await Future.delayed(Duration(milliseconds: _delayMs));
       }
     } finally {
       await raf.close();
     }
-    _audio.endStream(streamId);
+    if (!_stopRequested) {
+      _audio.endStream(streamId);
+    }
+  }
+
+  Future<void> _stopAll() async {
+    if (!_isPlaying && !_mixerStarted) return;
+    _stopAudioEngine();
+    if (mounted) {
+      setState(() => _isPlaying = false);
+    }
   }
 
   Future<void> _playAll() async {
     if (_tracks.isEmpty || _isPlaying) return;
     _ensureMixer();
+    _stopRequested = false;
+    trackIndexToStreamId.clear();
 
     setState(() => _isPlaying = true);
 
-
-    onToggleSpeaker(_useSpeaker); // Cập nhật lại thiết bị phát nếu người dùng đã toggle trước đó
+    await onToggleSpeaker(
+      _useSpeaker,
+    ); // Cập nhật lại thiết bị phát nếu người dùng đã toggle trước đó
     // Tạo stream cho từng track
-    
+
     for (int i = 0; i < _tracks.length; i++) {
       final streamId = _audio.createStream();
       if (streamId >= 0) trackIndexToStreamId[i] = streamId;
@@ -200,8 +237,12 @@ class _AudioPageState extends State<AudioPage> {
         for (final entry in trackIndexToStreamId.entries)
           _streamFile(entry.value, _tracks[entry.key]),
       ]);
+      await _audio.waitMixerIdleAsync();
     } finally {
-      setState(() => _isPlaying = false);
+      _destroyAllStreams();
+      if (mounted) {
+        setState(() => _isPlaying = false);
+      }
     }
   }
 
@@ -215,7 +256,8 @@ class _AudioPageState extends State<AudioPage> {
         actions: [
           if (Platform.isAndroid || Platform.isIOS)
             IconButton(
-              tooltip: _useSpeaker ? 'Đang dùng loa ngoài' : 'Đang dùng loa trong',
+              tooltip:
+                  _useSpeaker ? 'Đang dùng loa ngoài' : 'Đang dùng loa trong',
               icon: Icon(_useSpeaker ? Icons.volume_up : Icons.hearing),
               onPressed: () => onToggleSpeaker(!_useSpeaker),
             )
@@ -252,8 +294,10 @@ class _AudioPageState extends State<AudioPage> {
                     decoration: const InputDecoration(
                       isDense: true,
                       border: OutlineInputBorder(),
-                      contentPadding:
-                          EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                      contentPadding: EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 6,
+                      ),
                     ),
                     onChanged: (v) => _delayMs = int.tryParse(v) ?? _delayMs,
                     enabled: !_isPlaying,
@@ -272,21 +316,24 @@ class _AudioPageState extends State<AudioPage> {
 
           // ── Track list ─────────────────────────────────────────────────
           Expanded(
-            child: _tracks.isEmpty
-                ? const Center(
-                    child: Text('Chưa có tệp. Nhấn + để thêm tệp PCM.'))
-                : ListView.separated(
-                    padding: const EdgeInsets.all(12),
-                    itemCount: _tracks.length,
-                    separatorBuilder: (_, __) => const SizedBox(height: 6),
-                    itemBuilder: (context, i) => _TrackTile(
-                      index: i + 1,
-                      track: _tracks[i],
-                      canRemove: !_isPlaying,
-                      onRemove: () => _removeTrack(i),
-                      onDelayChanged: (v) => _tracks[i].delayMs = v,
+            child:
+                _tracks.isEmpty
+                    ? const Center(
+                      child: Text('Chưa có tệp. Nhấn + để thêm tệp PCM.'),
+                    )
+                    : ListView.separated(
+                      padding: const EdgeInsets.all(12),
+                      itemCount: _tracks.length,
+                      separatorBuilder: (_, __) => const SizedBox(height: 6),
+                      itemBuilder:
+                          (context, i) => _TrackTile(
+                            index: i + 1,
+                            track: _tracks[i],
+                            canRemove: !_isPlaying,
+                            onRemove: () => _removeTrack(i),
+                            onDelayChanged: (v) => _tracks[i].delayMs = v,
+                          ),
                     ),
-                  ),
           ),
 
           // ── Bottom bar ─────────────────────────────────────────────────
@@ -306,18 +353,21 @@ class _AudioPageState extends State<AudioPage> {
                   Expanded(
                     child: FilledButton.icon(
                       onPressed:
-                          _tracks.isNotEmpty && !_isPlaying ? _playAll : null,
-                      icon: _isPlaying
-                          ? const SizedBox(
-                              width: 18,
-                              height: 18,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 2,
-                                color: Colors.white,
-                              ),
-                            )
-                          : const Icon(Icons.play_arrow),
-                      label: Text(_isPlaying ? 'Đang phát…' : 'Phát tất cả'),
+                          _isPlaying
+                              ? _stopAll
+                              : (_tracks.isNotEmpty ? _playAll : null),
+                      style:
+                          _isPlaying
+                              ? FilledButton.styleFrom(
+                                backgroundColor: Colors.red,
+                                foregroundColor: Colors.white,
+                              )
+                              : null,
+                      icon:
+                          _isPlaying
+                              ? const Icon(Icons.stop)
+                              : const Icon(Icons.play_arrow),
+                      label: Text(_isPlaying ? 'Dừng phát' : 'Phát tất cả'),
                     ),
                   ),
                 ],
@@ -360,12 +410,16 @@ class _TrackTile extends StatelessWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(track.name,
-                      overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context).textTheme.bodyMedium),
-                  Text(track.path,
-                      overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context).textTheme.bodySmall),
+                  Text(
+                    track.name,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.bodyMedium,
+                  ),
+                  Text(
+                    track.path,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
                 ],
               ),
             ),
@@ -380,8 +434,10 @@ class _TrackTile extends StatelessWidget {
                 decoration: const InputDecoration(
                   isDense: true,
                   border: OutlineInputBorder(),
-                  contentPadding:
-                      EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+                  contentPadding: EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 6,
+                  ),
                   suffixText: 'ms',
                   labelText: 'Delay',
                 ),
